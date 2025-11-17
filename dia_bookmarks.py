@@ -1,6 +1,5 @@
 from __future__ import annotations
 import argparse
-import csv
 import json
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -8,6 +7,7 @@ from typing import Dict, Iterable, Iterator, List, Tuple
 
 # macOS Dia bookmark store (Chrome-based layout).
 DIA_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Dia" / "User Data"
+DEFAULT_OUTPUT_DIR = Path("output")
 
 
 @dataclass
@@ -83,35 +83,36 @@ def collect_all_bookmarks() -> List[Bookmark]:
     return bookmarks
 
 
-def export_json(bookmarks: List[Bookmark], output: Path | None) -> None:
-    payload = [asdict(bm) for bm in bookmarks]
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
-    if output:
-        output.write_text(data, encoding="utf-8")
-    else:
-        print(data)
-
-
-def export_csv(bookmarks: List[Bookmark], output: Path | None) -> None:
-    fieldnames = ["profile", "folder", "name", "url"]
-    if output:
-        fout = output.open("w", encoding="utf-8", newline="")
-        close = True
-    else:
-        import sys
-        fout = sys.stdout
-        close = False
-    writer = csv.DictWriter(fout, fieldnames=fieldnames)
-    writer.writeheader()
-    for bm in bookmarks:
-        writer.writerow(asdict(bm))
-    if close:
-        fout.close()
-
-
 def export_html(bookmarks: List[Bookmark], output: Path | None) -> None:
-    # Netscape Bookmark File format (widely accepted by browsers)
+    # Netscape Bookmark File format with folder nesting preserved
     from html import escape
+
+    @dataclass
+    class FolderNode:
+        name: str
+        children: Dict[str, "FolderNode"]
+        links: List[Bookmark]
+
+    root = FolderNode(name="root", children={}, links=[])
+
+    def add_bookmark(node: FolderNode, path_parts: List[str], bm: Bookmark) -> None:
+        if not path_parts:
+            node.links.append(bm)
+            return
+        head, *tail = path_parts
+        if head not in node.children:
+            node.children[head] = FolderNode(name=head, children={}, links=[])
+        add_bookmark(node.children[head], tail, bm)
+
+    for bm in bookmarks:
+        parts = [p for p in bm.folder.split("/") if p]
+        # Deduplicate consecutive identical parts (e.g., "Bookmarks Bar/Bookmarks Bar")
+        deduped: List[str] = []
+        for part in parts:
+            if deduped and deduped[-1] == part:
+                continue
+            deduped.append(part)
+        add_bookmark(root, deduped, bm)
 
     lines = [
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
@@ -121,10 +122,28 @@ def export_html(bookmarks: List[Bookmark], output: Path | None) -> None:
         "<H1>Bookmarks</H1>",
         "<DL><p>",
     ]
-    for bm in bookmarks:
-        title = escape(f"{bm.name} ({bm.profile})") if bm.profile else escape(bm.name)
+
+    def emit_folder(node: FolderNode, indent: int = 1) -> None:
+        indent_str = "    " * indent
+        for child in node.children.values():
+            lines.append(f"{indent_str}<DT><H3>{escape(child.name)}</H3>")
+            lines.append(f"{indent_str}<DL><p>")
+            # links directly under this folder
+            for bm in child.links:
+                title = escape(bm.name or bm.url)
+                href = escape(bm.url)
+                lines.append(f"{indent_str}    <DT><A HREF=\"{href}\">{title}</A>")
+            # nested folders
+            emit_folder(child, indent + 1)
+            lines.append(f"{indent_str}</DL><p>")
+
+    # emit links at root (no folder). Keep grouped at top.
+    for bm in root.links:
+        title = escape(bm.name or bm.url)
         href = escape(bm.url)
-        lines.append(f"  <DT><A HREF=\"{href}\">{title}</A>")
+        lines.append(f"    <DT><A HREF=\"{href}\">{title}</A>")
+
+    emit_folder(root, indent=1)
     lines.append("</DL><p>")
 
     data = "\n".join(lines)
@@ -132,6 +151,25 @@ def export_html(bookmarks: List[Bookmark], output: Path | None) -> None:
         output.write_text(data, encoding="utf-8")
     else:
         print(data)
+
+
+def export_text(bookmarks: List[Bookmark], output: Path | None) -> None:
+    # Pretty-print grouped by profile
+    lines: List[str] = []
+    current_profile = None
+    for bm in bookmarks:
+        if bm.profile != current_profile:
+            current_profile = bm.profile
+            lines.append(
+                f"=== Profile: {current_profile} ({DIA_SUPPORT_DIR / current_profile / 'Bookmarks'}) ==="
+            )
+        lines.append(f"[{bm.profile}] {bm.folder} :: {bm.name} -> {bm.url}")
+
+    text = "\n".join(lines)
+    if output:
+        output.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
 
 
 def main(argv: Iterable[str] | None = None) -> None:
@@ -144,15 +182,21 @@ def main(argv: Iterable[str] | None = None) -> None:
     )
     parser.add_argument(
         "--format",
-        choices=["text", "json", "csv", "html"],
-        default="text",
-        help="Output format (text|json|csv|html). Default: text",
+        choices=["html", "text"],
+        default="html",
+        help="Output format (html|text). Default: html",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="Write output to file. If omitted, prints to stdout.",
+        help="Write output to file. If omitted, html goes to output/bookmarks.html, text to stdout.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="Base directory for html output when -o is not provided (default: output).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -171,25 +215,19 @@ def main(argv: Iterable[str] | None = None) -> None:
     for profile, bookmark_path in selected:
         collected.extend(load_bookmarks(bookmark_path, profile))
 
-    if args.format == "text":
-        # Pretty-print grouped by profile to stdout only.
-        current_profile = None
-        for bm in collected:
-            if bm.profile != current_profile:
-                current_profile = bm.profile
-                print(
-                    f"=== Profile: {current_profile} ({DIA_SUPPORT_DIR / current_profile / 'Bookmarks'}) ==="
-                )
-            print(f"[{bm.profile}] {bm.folder} :: {bm.name} -> {bm.url}")
-    elif args.format == "json":
-        export_json(collected, args.output)
-    elif args.format == "csv":
-        export_csv(collected, args.output)
-    elif args.format == "html":
-        export_html(collected, args.output)
-
-    if args.output and args.format != "text":
-        print(f"Wrote {args.format} to {args.output}")
+    if args.format == "html":
+        out_path = args.output
+        if out_path is None:
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            out_path = args.output_dir / "bookmarks.html"
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        export_html(collected, out_path)
+        print(f"Wrote html to {out_path}")
+    elif args.format == "text":
+        export_text(collected, args.output)
+        if args.output:
+            print(f"Wrote text to {args.output}")
 
 
 if __name__ == "__main__":
