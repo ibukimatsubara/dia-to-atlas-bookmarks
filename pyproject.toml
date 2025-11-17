@@ -1,0 +1,12 @@
+[project]
+name = "dia2altas"
+version = "0.1.0"
+description = "Export Dia browser bookmarks on macOS to feed into other tools"
+authors = [{ name = "ketiv" }]
+requires-python = ">=3.10"
+
+[project.scripts]
+dia-bookmarks = "dia_bookmarks:main"
+
+[tool.uv]
+dev-dependencies = []
